@@ -27,6 +27,22 @@ config ZMK_RUNTIME_INPUT_PROCESSOR_INERTIA_REVERSE_EXIT_MAX
     range 1 65535
     default 12
 
+config ZMK_RUNTIME_INPUT_PROCESSOR_TEMP_LAYER_MIN_MOVE
+    int "Default movement required before the temp-layer activates"
+    range 0 10000
+    default 0
+    help
+      Sum of |value| over pointing events that must accumulate before the
+      temp-layer is activated. 0 activates on any non-zero event (original
+      behavior). Movement below the threshold still reaches the host; only
+      the layer activation waits. Overridable at runtime through the
+      custom-settings key "temp_layer_min_move".
+
+config ZMK_RUNTIME_INPUT_PROCESSOR_TEMP_LAYER_MOVE_WINDOW_MS
+    int "Idle gap that restarts the temp-layer movement accumulator"
+    range 10 5000
+    default 200
+
 config ZMK_RUNTIME_INPUT_PROCESSOR_STUDIO_RPC
     bool "Enable runtime input processor custom Studio RPC"
     depends on ZMK_STUDIO

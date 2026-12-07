@@ -216,6 +216,14 @@ struct runtime_processor_data {
     bool temp_layer_keep_active; // Set by behavior to prevent deactivation
     int64_t last_input_timestamp;
     int64_t last_keypress_timestamp;
+    // Raw key-position press time. Unlike last_keypress_timestamp (stamped on
+    // keycode_state_changed), this is stamped the moment a key goes down, so
+    // it also covers keys whose keycode is delayed by combo / hold-tap
+    // resolution.
+    int64_t last_position_press_timestamp;
+    // Movement accumulated toward temp-layer activation (see
+    // temp_layer_min_move).
+    int32_t temp_layer_move_acc;
 };
 
 static void update_rotation_values(struct runtime_processor_data *data) {
@@ -233,6 +241,22 @@ static void update_rotation_values(struct runtime_processor_data *data) {
     LOG_DBG("Rotation %d degrees: cos=%d, sin=%d", data->rotation_degrees, data->cos_val,
             data->sin_val);
 }
+
+/*
+ * Minimum movement (sum of |value| over X/Y events, in the units this
+ * processor receives) required before the temp-layer is activated. 0 keeps
+ * the original behavior (any non-zero event activates). Movement below the
+ * threshold is still passed on unchanged - only the layer activation waits.
+ * The accumulator restarts after CONFIG_..._TEMP_LAYER_MOVE_WINDOW_MS without
+ * movement, on any key press, and while the post-keypress activation delay is
+ * in effect.
+ *
+ * Runtime value: custom-settings key "temp_layer_min_move" (int32) under this
+ * module's subsystem, written through the generic custom-settings RPC. It is
+ * deliberately NOT part of the per-processor settings blob, so the persisted
+ * blob layout and this module's own RPC stay untouched.
+ */
+static int32_t temp_layer_min_move = CONFIG_ZMK_RUNTIME_INPUT_PROCESSOR_TEMP_LAYER_MIN_MOVE;
 
 // Temp-layer layer work handlers
 static void temp_layer_activation_work_handler(struct k_work *work) {
@@ -894,15 +918,43 @@ static int runtime_processor_handle_event(const struct device *dev, struct input
     // Handle temp-layer layer activation
     if (data->temp_layer_enabled && event->value != 0) {
         int64_t now = k_uptime_get();
+        int64_t prev_input_timestamp = data->last_input_timestamp;
         data->last_input_timestamp = now;
 
         // Check if we should activate the layer
         if (!data->temp_layer_layer_active) {
-            // Only activate if no key press within activation delay window
-            if (data->last_keypress_timestamp == 0 ||
-                (now - data->last_keypress_timestamp) >= data->temp_layer_activation_delay_ms) {
+            // Only activate if no key press within activation delay window.
+            // Use the later of the keycode time and the raw position-press
+            // time so combo / hold-tap candidates count from the moment they
+            // are pressed.
+            int64_t last_key =
+                MAX(data->last_keypress_timestamp, data->last_position_press_timestamp);
+            bool key_guard_ok =
+                last_key == 0 || (now - last_key) >= data->temp_layer_activation_delay_ms;
+            int32_t min_move = temp_layer_min_move;
+
+            if (!key_guard_ok) {
+                data->temp_layer_move_acc = 0;
+            } else if (min_move <= 0) {
                 // Schedule activation
                 k_work_reschedule(&data->temp_layer_activation_work, K_NO_WAIT);
+            } else {
+                if (prev_input_timestamp == 0 ||
+                    (now - prev_input_timestamp) >
+                        CONFIG_ZMK_RUNTIME_INPUT_PROCESSOR_TEMP_LAYER_MOVE_WINDOW_MS) {
+                    data->temp_layer_move_acc = 0;
+                }
+                int32_t amount = event->value < 0 ? -event->value : event->value;
+                if (amount > INT32_MAX - data->temp_layer_move_acc) {
+                    data->temp_layer_move_acc = INT32_MAX;
+                } else {
+                    data->temp_layer_move_acc += amount;
+                }
+                if (data->temp_layer_move_acc >= min_move) {
+                    data->temp_layer_move_acc = 0;
+                    // Schedule activation
+                    k_work_reschedule(&data->temp_layer_activation_work, K_NO_WAIT);
+                }
             }
         }
     }
@@ -1369,6 +1421,8 @@ static int runtime_processor_init(const struct device *dev) {
     data->temp_layer_keep_active = false;
     data->last_input_timestamp = 0;
     data->last_keypress_timestamp = 0;
+    data->last_position_press_timestamp = 0;
+    data->temp_layer_move_acc = 0;
 
     // Initialize active layers from DT defaults
     data->active_layers = cfg->initial_active_layers;
@@ -1810,6 +1864,49 @@ DT_INST_FOREACH_STATUS_OKAY(RUNTIME_PROCESSOR_INST)
         ZMK_CUSTOM_SETTING_NO_CONSTRAINT);
 
 DT_INST_FOREACH_STATUS_OKAY(RUNTIME_PROCESSOR_SETTINGS_INST)
+
+/* Global temp-layer activation threshold (see temp_layer_min_move above). */
+#define RIP_TEMP_LAYER_MIN_MOVE_KEY "temp_layer_min_move"
+#define RIP_TEMP_LAYER_MIN_MOVE_MAX 10000
+
+ZMK_CUSTOM_SETTING_DEFINE(
+    runtime_processor_setting_temp_layer_min_move, RIP_SETTINGS_SUBSYSTEM_ID,
+    RIP_TEMP_LAYER_MIN_MOVE_KEY, ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32,
+    ZMK_CUSTOM_SETTING_VALUE_INT32(CONFIG_ZMK_RUNTIME_INPUT_PROCESSOR_TEMP_LAYER_MIN_MOVE),
+    ZMK_CUSTOM_SETTING_CONFIDENTIALITY_RPC_PUBLIC, ZMK_CUSTOM_SETTING_PERMISSION_UNSECURE,
+    ZMK_CUSTOM_SETTING_PERMISSION_UNSECURE,
+    ZMK_CUSTOM_SETTING_RANGE_INT32(0, RIP_TEMP_LAYER_MIN_MOVE_MAX));
+
+static void temp_layer_min_move_reload(void) {
+    struct zmk_custom_setting_value value;
+    int ret = zmk_custom_setting_read_by_key(RIP_SETTINGS_SUBSYSTEM_ID,
+                                             RIP_TEMP_LAYER_MIN_MOVE_KEY, &value);
+    if (ret != 0 || value.type != ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32) {
+        return;
+    }
+    temp_layer_min_move = CLAMP(value.int32_value, 0, RIP_TEMP_LAYER_MIN_MOVE_MAX);
+    LOG_INF("Temp-layer min move: %d", temp_layer_min_move);
+}
+
+/* Re-read on boot load and on every later change (update / save / discard /
+ * reset all just mean "use the effective value now"). */
+static int temp_layer_min_move_listener(const zmk_event_t *eh) {
+    if (as_zmk_custom_settings_initialized(eh) != NULL) {
+        temp_layer_min_move_reload();
+        return ZMK_EV_EVENT_BUBBLE;
+    }
+    const struct zmk_custom_setting_changed *ev = as_zmk_custom_setting_changed(eh);
+    if (ev == NULL || ev->setting == NULL || ev->setting->key == NULL ||
+        strcmp(ev->setting->key, RIP_TEMP_LAYER_MIN_MOVE_KEY) != 0) {
+        return ZMK_EV_EVENT_BUBBLE;
+    }
+    temp_layer_min_move_reload();
+    return ZMK_EV_EVENT_BUBBLE;
+}
+
+ZMK_LISTENER(runtime_processor_temp_layer_min_move, temp_layer_min_move_listener);
+ZMK_SUBSCRIPTION(runtime_processor_temp_layer_min_move, zmk_custom_setting_changed);
+ZMK_SUBSCRIPTION(runtime_processor_temp_layer_min_move, zmk_custom_settings_initialized);
 #endif
 
 #if DT_HAS_COMPAT_STATUS_OKAY(DT_DRV_COMPAT)
@@ -2075,10 +2172,17 @@ static int position_state_changed_listener(const zmk_event_t *eh) {
     }
 
     // Check temp-layer deactivation for all processors
+    int64_t position_press_now = k_uptime_get();
     for (size_t i = 0; i < runtime_processors_count; i++) {
         const struct device *dev = runtime_processors[i];
         const struct runtime_processor_config *cfg = dev->config;
         struct runtime_processor_data *data = dev->data;
+
+        // Remember the raw press time for the activation guard, and restart
+        // the movement accumulator: movement before a key press must not
+        // count toward activating the temp-layer after it.
+        data->last_position_press_timestamp = position_press_now;
+        data->temp_layer_move_acc = 0;
 
         // Check if temp-layer layer should be deactivated
         if (!data->temp_layer_enabled || !data->temp_layer_layer_active ||
